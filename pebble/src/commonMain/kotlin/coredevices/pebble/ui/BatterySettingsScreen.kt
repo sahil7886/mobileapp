@@ -2,6 +2,8 @@ package coredevices.pebble.ui
 
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
+import androidx.compose.foundation.gestures.detectHorizontalDragGestures
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -20,12 +22,19 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.drawText
+import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -36,6 +45,10 @@ import coredevices.pebble.services.calculateBatteryUsageSummary
 import io.rebble.libpebblecommon.connection.ConnectedPebble
 import io.rebble.libpebblecommon.connection.KnownPebbleDevice
 import kotlinx.coroutines.flow.flowOf
+import kotlinx.datetime.Instant
+import kotlinx.datetime.TimeZone
+import kotlinx.datetime.toLocalDateTime
+import kotlin.math.abs
 import kotlin.math.roundToInt
 import org.koin.compose.koinInject
 
@@ -163,37 +176,168 @@ private fun BatteryHistoryChart(samples: List<BatteryHistoryEntry>) {
     val lineColor = MaterialTheme.colorScheme.primary
     val gridColor = MaterialTheme.colorScheme.outlineVariant
     val background = MaterialTheme.colorScheme.surfaceContainerHighest
+    val axisColor = MaterialTheme.colorScheme.onSurfaceVariant
     val chartSamples = remember(samples) { samples.downsampleForChart() }
+    var selectedSample by remember(chartSamples) { mutableStateOf(chartSamples.lastOrNull()) }
+    val density = LocalDensity.current
+    val yAxisWidthPx = with(density) { 40.dp.toPx() }
+    val plotRightPaddingPx = with(density) { 8.dp.toPx() }
+    val textMeasurer = rememberTextMeasurer()
+    val axisLabelStyle = TextStyle(fontSize = 11.sp, color = axisColor)
+    val timeRange = remember(chartSamples) {
+        (chartSamples.last().recordedAt - chartSamples.first().recordedAt).coerceAtLeast(1L)
+    }
 
-    Canvas(
-        modifier = Modifier
-            .fillMaxWidth()
-            .height(180.dp),
-    ) {
-        drawRoundRect(
-            color = background,
-            cornerRadius = androidx.compose.ui.geometry.CornerRadius(12.dp.toPx()),
+    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Text(
+            text = "Battery level (%)",
+            style = MaterialTheme.typography.labelMedium,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
-        listOf(25, 50, 75).forEach { level ->
-            val y = size.height * (1f - level / 100f)
-            drawLine(gridColor, Offset(0f, y), Offset(size.width, y), strokeWidth = 1.dp.toPx())
+
+        Canvas(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(220.dp)
+                .pointerInput(chartSamples, yAxisWidthPx, plotRightPaddingPx) {
+                    fun selectSample(offsetX: Float) {
+                        selectedSample = chartSamples.closestToChartX(
+                            x = offsetX,
+                            plotLeft = yAxisWidthPx,
+                            plotRight = size.width - plotRightPaddingPx,
+                        )
+                    }
+
+                    detectTapGestures { offset -> selectSample(offset.x) }
+                }
+                .pointerInput(chartSamples, yAxisWidthPx, plotRightPaddingPx) {
+                    fun selectSample(offsetX: Float) {
+                        selectedSample = chartSamples.closestToChartX(
+                            x = offsetX,
+                            plotLeft = yAxisWidthPx,
+                            plotRight = size.width - plotRightPaddingPx,
+                        )
+                    }
+
+                    detectHorizontalDragGestures(
+                        onDragStart = { offset -> selectSample(offset.x) },
+                        onDragEnd = {},
+                        onDragCancel = {},
+                    ) { change, _ -> selectSample(change.position.x) }
+                },
+        ) {
+            val plotTop = 12.dp.toPx()
+            val xAxisHeight = 28.dp.toPx()
+            val plotBottom = size.height - xAxisHeight
+            val plotLeft = yAxisWidthPx
+            val plotRight = size.width - plotRightPaddingPx
+            val plotWidth = (plotRight - plotLeft).coerceAtLeast(1f)
+            val plotHeight = (plotBottom - plotTop).coerceAtLeast(1f)
+
+            drawRoundRect(
+                color = background,
+                cornerRadius = androidx.compose.ui.geometry.CornerRadius(12.dp.toPx()),
+            )
+
+            fun xForTimestamp(timestamp: Long): Float = if (chartSamples.size == 1) {
+                plotLeft + plotWidth / 2
+            } else {
+                plotLeft + (timestamp - chartSamples.first().recordedAt).toFloat() / timeRange * plotWidth
+            }
+
+            fun yForBatteryLevel(level: Int): Float =
+                plotTop + (1f - level / 100f) * plotHeight
+
+            listOf(100, 75, 50, 25, 0).forEach { level ->
+                val y = yForBatteryLevel(level)
+                drawLine(
+                    color = gridColor,
+                    start = Offset(plotLeft, y),
+                    end = Offset(plotRight, y),
+                    strokeWidth = 1.dp.toPx(),
+                )
+                val label = textMeasurer.measure("$level%", axisLabelStyle)
+                drawText(
+                    textLayoutResult = label,
+                    topLeft = Offset(plotLeft - label.size.width - 6.dp.toPx(), y - label.size.height / 2),
+                )
+            }
+            drawLine(gridColor, Offset(plotLeft, plotTop), Offset(plotLeft, plotBottom), 1.dp.toPx())
+            drawLine(gridColor, Offset(plotLeft, plotBottom), Offset(plotRight, plotBottom), 1.dp.toPx())
+
+            val axisTimestamps = listOf(
+                chartSamples.first().recordedAt,
+                chartSamples.first().recordedAt + timeRange / 2,
+                chartSamples.last().recordedAt,
+            ).distinct()
+            axisTimestamps.forEach { timestamp ->
+                val label = textMeasurer.measure(
+                    formatBatteryAxisTimestamp(timestamp, timeRange),
+                    axisLabelStyle,
+                )
+                val labelX = (xForTimestamp(timestamp) - label.size.width / 2)
+                    .coerceIn(plotLeft, plotRight - label.size.width)
+                drawText(
+                    textLayoutResult = label,
+                    topLeft = Offset(labelX, plotBottom + 8.dp.toPx()),
+                )
+            }
+
+            val path = Path()
+            chartSamples.forEachIndexed { index, sample ->
+                val point = Offset(xForTimestamp(sample.recordedAt), yForBatteryLevel(sample.batteryLevel))
+                if (index == 0) path.moveTo(point.x, point.y) else path.lineTo(point.x, point.y)
+            }
+            if (chartSamples.size == 1) {
+                val sample = chartSamples.first()
+                drawCircle(lineColor, radius = 5.dp.toPx(), center = Offset(xForTimestamp(sample.recordedAt), yForBatteryLevel(sample.batteryLevel)))
+            } else {
+                drawPath(path, lineColor, style = Stroke(width = 3.dp.toPx()))
+            }
+
+            selectedSample?.let { sample ->
+                val point = Offset(xForTimestamp(sample.recordedAt), yForBatteryLevel(sample.batteryLevel))
+                drawLine(
+                    color = axisColor,
+                    start = Offset(point.x, plotTop),
+                    end = Offset(point.x, plotBottom),
+                    strokeWidth = 1.5.dp.toPx(),
+                )
+                drawCircle(background, radius = 7.dp.toPx(), center = point)
+                drawCircle(lineColor, radius = 4.dp.toPx(), center = point)
+            }
         }
 
-        if (chartSamples.size == 1) {
-            val y = size.height * (1f - chartSamples.first().batteryLevel / 100f)
-            drawCircle(lineColor, radius = 5.dp.toPx(), center = Offset(size.width / 2, y))
-            return@Canvas
+        Text(
+            text = "Recorded at",
+            modifier = Modifier.fillMaxWidth(),
+            style = MaterialTheme.typography.labelMedium,
+            textAlign = TextAlign.Center,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+        selectedSample?.let { sample ->
+            Card(
+                modifier = Modifier.fillMaxWidth(),
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerHigh),
+            ) {
+                Column(modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp)) {
+                    Text(
+                        text = "Selected reading",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    Text(
+                        text = "${sample.batteryLevel}% at ${formatBatteryTimestamp(sample.recordedAt)}",
+                        style = MaterialTheme.typography.bodyLarge,
+                    )
+                    Text(
+                        text = "Tap or drag across the chart to inspect another reading.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+            }
         }
-
-        val firstTime = chartSamples.first().recordedAt
-        val timeRange = (chartSamples.last().recordedAt - firstTime).coerceAtLeast(1L)
-        val path = Path()
-        chartSamples.forEachIndexed { index, sample ->
-            val x = (sample.recordedAt - firstTime).toFloat() / timeRange * size.width
-            val y = size.height * (1f - sample.batteryLevel / 100f)
-            if (index == 0) path.moveTo(x, y) else path.lineTo(x, y)
-        }
-        drawPath(path, lineColor, style = Stroke(width = 3.dp.toPx()))
     }
 }
 
@@ -231,6 +375,51 @@ private fun List<BatteryHistoryEntry>.downsampleForChart(maxPoints: Int = 120): 
     val step = (size - 1).toDouble() / (maxPoints - 1)
     return List(maxPoints) { index -> this[(index * step).roundToInt()] }
 }
+
+private fun List<BatteryHistoryEntry>.closestToChartX(
+    x: Float,
+    plotLeft: Float,
+    plotRight: Float,
+): BatteryHistoryEntry? {
+    if (isEmpty()) return null
+    if (size == 1) return first()
+
+    val firstTime = first().recordedAt
+    val timeRange = (last().recordedAt - firstTime).coerceAtLeast(1L)
+    val plotWidth = (plotRight - plotLeft).coerceAtLeast(1f)
+    val chartX = x.coerceIn(plotLeft, plotRight)
+    val targetTime = firstTime + ((chartX - plotLeft) / plotWidth * timeRange).toLong()
+    return minByOrNull { abs(it.recordedAt - targetTime) }
+}
+
+private fun formatBatteryAxisTimestamp(recordedAt: Long, timeRange: Long): String {
+    val dateTime = Instant.fromEpochMilliseconds(recordedAt).toLocalDateTime(TimeZone.currentSystemDefault())
+    return if (timeRange < 36 * 60 * 60 * 1000L) {
+        formatBatteryClockTime(dateTime.hour, dateTime.minute)
+    } else {
+        "${batteryMonthName(dateTime.monthNumber)} ${dateTime.day}"
+    }
+}
+
+private fun formatBatteryTimestamp(recordedAt: Long): String {
+    val dateTime = Instant.fromEpochMilliseconds(recordedAt).toLocalDateTime(TimeZone.currentSystemDefault())
+    return "${batteryMonthName(dateTime.monthNumber)} ${dateTime.day}, ${dateTime.year} at " +
+        formatBatteryClockTime(dateTime.hour, dateTime.minute)
+}
+
+private fun formatBatteryClockTime(hour: Int, minute: Int): String {
+    val hour12 = when (hour % 12) {
+        0 -> 12
+        else -> hour % 12
+    }
+    val meridiem = if (hour < 12) "AM" else "PM"
+    return "$hour12:${minute.toString().padStart(2, '0')} $meridiem"
+}
+
+private fun batteryMonthName(month: Int): String = listOf(
+    "Jan", "Feb", "Mar", "Apr", "May", "Jun",
+    "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+)[month - 1]
 
 private fun formatDrainPerDay(value: Double): String = (value * 10).roundToInt().div(10.0).toString()
 
