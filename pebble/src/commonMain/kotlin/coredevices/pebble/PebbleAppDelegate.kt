@@ -41,6 +41,7 @@ import kotlinx.coroutines.joinAll
 import kotlinx.coroutines.launch
 import kotlinx.io.files.Path
 import kotlin.time.Clock
+import kotlin.time.Duration.Companion.minutes
 
 class PebbleAppDelegate(
     private val libPebble: LibPebble,
@@ -154,6 +155,15 @@ class PebbleAppDelegate(
                 }
             }
             GlobalScope.launch {
+                // A Battery Service notification is only guaranteed when the rounded level
+                // changes. Persist the last confirmed connected-watch value on a fixed cadence
+                // as well, so flat stretches remain visible in local battery history.
+                while (true) {
+                    batteryHistory.recordConnectedWatches(libPebble.watches.value)
+                    kotlinx.coroutines.delay(5.minutes)
+                }
+            }
+            GlobalScope.launch {
                 libPebble.watches.flatMapLatest { watches ->
                     val flows = watches.filterIsInstance<ConnectedPebble.PKJS>()
                         .map { it.currentPKJSSession }
@@ -180,6 +190,12 @@ class PebbleAppDelegate(
                     analytics.updateLastConnectedSerial(lastConnectedSerial)
                 }
             }
+        }
+    }
+
+    private suspend fun BatteryHistoryRepository.recordConnectedWatches(watches: List<PebbleDevice>) {
+        watches.filterIsInstance<CommonConnectedDevice>().forEach { watch ->
+            watch.batteryLevel?.let { record(watch.serial, it) }
         }
     }
 

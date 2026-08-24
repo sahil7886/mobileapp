@@ -5,7 +5,9 @@ import coredevices.database.BatteryHistoryEntry
 import kotlinx.coroutines.flow.Flow
 import kotlin.time.Clock
 
-private const val SAMPLE_INTERVAL_MS = 6 * 60 * 60 * 1000L
+// Preserve a regular local time series even when the integer battery percentage is unchanged.
+// Five minutes provides useful overnight resolution while keeping 90 days of history small.
+private const val SAMPLE_INTERVAL_MS = 5 * 60 * 1000L
 private const val RETENTION_MS = 90 * 24 * 60 * 60 * 1000L
 private const val CLEANUP_INTERVAL_MS = 24 * 60 * 60 * 1000L
 

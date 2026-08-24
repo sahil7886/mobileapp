@@ -11,6 +11,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.io.IOException
+import kotlin.time.Duration.Companion.minutes
 import kotlin.time.Duration.Companion.seconds
 import kotlin.uuid.Uuid
 
@@ -48,6 +49,26 @@ class BatteryWatcher(
         val initialLevel = initialLevelBytes?.asBatteryLevel()
         logger.v { "initial batteryLevel = $initialLevel (raw: ${initialLevelBytes?.toHexString()})" }
         initialLevel?.let { _battery.value = it }
+
+        // Battery Service notifications are normally emitted only when the rounded percentage
+        // changes. Poll while the BLE connection is alive so the phone has a fresh, regular
+        // reading even during a long flat portion of the discharge curve.
+        scope.launch {
+            while (true) {
+                delay(BATTERY_POLL_INTERVAL)
+                val batteryLevel = try {
+                    gattClient.readCharacteristic(BATTERY_SERVICE_UUID, BATTERY_LEVEL_CHARACTERISTIC_UUID)
+                        ?.asBatteryLevel()
+                } catch (e: GattStatusException) {
+                    logger.d(e) { "periodic battery read failed" }
+                    null
+                } catch (e: IOException) {
+                    logger.d(e) { "periodic battery read failed" }
+                    null
+                }
+                batteryLevel?.let { _battery.value = it }
+            }
+        }
     }
 
     private suspend fun Flow<ByteArray>.collectBatteryChanges(): Boolean {
@@ -72,6 +93,7 @@ class BatteryWatcher(
     private fun ByteArray.asBatteryLevel(): Int? = getOrNull(0)?.toInt()
 
     companion object {
+        private val BATTERY_POLL_INTERVAL = 5.minutes
         private const val BLUETOOTH_BASE_UUID_POSTFIX = "0000-1000-8000-00805F9B34FB"
         private val BATTERY_SERVICE_UUID: Uuid = Uuid.parse("0000180F-$BLUETOOTH_BASE_UUID_POSTFIX")
         private val BATTERY_LEVEL_CHARACTERISTIC_UUID: Uuid = Uuid.parse("00002A19-$BLUETOOTH_BASE_UUID_POSTFIX")
