@@ -533,7 +533,14 @@ class PlatformHealthSync(
             terminalEndEpochSeconds = terminal?.timestampEpochSeconds,
             correctionEndEpochSeconds = tracker.workoutEndOverride(workoutId),
             activitySessionDurationSeconds = overlay?.duration,
-        ) ?: return false
+        ) ?: run {
+            logger.d {
+                "HEALTH_EXPORT_BUILTIN_WORKOUT waiting for completion workout=$workoutId " +
+                    "last=$recordedEndEpochSeconds terminal=${terminal != null} " +
+                    "activity=${overlay != null}"
+            }
+            return false
+        }
         val endEpochSeconds = end.epochSeconds
 
         val samples = detail
@@ -666,10 +673,10 @@ class PlatformHealthSync(
         val sleepOverlays = overlays.filter { it.type in sleepTypes }
         val exerciseOverlays = overlays.filter { it.type in exerciseTypes }
 
-        // A completed built-in Workout is already represented by the native HealthKit workout
-        // writer above. Do not send a second generic exercise session for the same overlay.
-        // If its high-resolution rows are still pending, retain the standard overlay checkpoint
-        // too, so a failed native write cannot later turn into an unassociated duplicate.
+        // A built-in Workout must be exported only through the native HealthKit writer.  Its
+        // DataLogging stream arrives incrementally, and treating the normal overlay as a generic
+        // session before the terminal packet arrives creates a second workout for the same watch
+        // session.  Retain that overlay until the detailed stream has been exported instead.
         val nativeManagedExerciseOverlays = if (nativeHeartRateExporter.isActive) {
             exerciseOverlays.filter { overlay ->
                 val detail = healthDataApi.getGranularHeartRateForRange(
@@ -679,11 +686,7 @@ class PlatformHealthSync(
                     it.workoutId == overlay.startTime &&
                         BuiltinWorkoutHeartRateProtocol.isBuiltinWorkoutRecord(it.recordId)
                 }
-                detail.hasExportableBuiltinWorkout(
-                    workoutId = overlay.startTime,
-                    activitySessionDurationSeconds = overlay.duration,
-                    correctionEndEpochSeconds = tracker.workoutEndOverride(overlay.startTime),
-                )
+                detail.isNotEmpty()
             }
         } else {
             emptyList()
@@ -774,26 +777,6 @@ class PlatformHealthSync(
         if (maxSyncedTimestamp > lastTimestamp) {
             tracker.lastSyncedOverlayTimestamp = maxSyncedTimestamp
         }
-    }
-
-    private fun List<io.rebble.libpebblecommon.database.entity.GranularHeartRateEntity>
-        .hasExportableBuiltinWorkout(
-            workoutId: Long,
-            activitySessionDurationSeconds: Long,
-            correctionEndEpochSeconds: Long?,
-        ): Boolean {
-        if (none { it.filteredBpm in 1..300 }) return false
-        val terminalEnd = filter {
-            it.flags and BuiltinWorkoutHeartRateProtocol.FLAG_WORKOUT_COMPLETE != 0
-        }.maxOfOrNull { it.timestampEpochSeconds }
-        val recordedEnd = terminalEnd ?: maxOfOrNull { it.timestampEpochSeconds } ?: return false
-        return resolveBuiltinWorkoutEnd(
-            workoutId = workoutId,
-            recordedEndEpochSeconds = recordedEnd,
-            terminalEndEpochSeconds = terminalEnd,
-            correctionEndEpochSeconds = correctionEndEpochSeconds,
-            activitySessionDurationSeconds = activitySessionDurationSeconds,
-        ) != null
     }
 
     private fun buildSleepSessions(overlays: List<OverlayDataEntity>): List<SleepSessionRecord> {
@@ -888,7 +871,6 @@ internal enum class BuiltinWorkoutEndSource(val logName: String) {
     UserCorrection("user-correction"),
     TerminalRecord("terminal-record"),
     ActivitySession("activity-session-recovery"),
-    FinalHeartRateSample("final-heart-rate-sample-recovery"),
 }
 
 internal data class BuiltinWorkoutEnd(
@@ -897,11 +879,11 @@ internal data class BuiltinWorkoutEnd(
 )
 
 /**
- * A detailed stream should normally have a terminal record from the watch firmware. Older
- * firmware occasionally lost that final packet after the ActivitySession had already been
- * persisted. Prefer that matching session as recovery, but if it is unavailable, use the final
- * received HR sample to close and release the otherwise permanently-pending stream. A user
- * correction is always the explicit, highest-priority choice.
+ * A detailed stream must have durable evidence that the workout ended before it is exported.
+ * The DataLogging transport sends an active workout in several batches, so its latest sample is
+ * not an end marker. Older firmware can lose the terminal packet after persisting the matching
+ * ActivitySession; that completed summary remains a safe recovery source. A user correction is
+ * always the explicit, highest-priority choice.
  */
 internal fun resolveBuiltinWorkoutEnd(
     workoutId: Long,
@@ -928,11 +910,7 @@ internal fun resolveBuiltinWorkoutEnd(
         return BuiltinWorkoutEnd(activitySessionEnd, BuiltinWorkoutEndSource.ActivitySession)
     }
 
-    // Export filters samples with `< end`, so advance by one second to retain the final sample.
-    return BuiltinWorkoutEnd(
-        recordedEndEpochSeconds + 1,
-        BuiltinWorkoutEndSource.FinalHeartRateSample,
-    )
+    return null
 }
 
 /**

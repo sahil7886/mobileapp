@@ -6,6 +6,7 @@ import io.rebble.libpebblecommon.datalogging.SleepCaptureProtocol
 import io.rebble.libpebblecommon.health.OverlayType
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertNull
 
 class PlatformHealthSyncTest {
 
@@ -41,12 +42,8 @@ class PlatformHealthSyncTest {
     }
 
     @Test
-    fun finalHeartRateSample_recoversWhenNoOtherCompletionSourceExists() {
-        assertEquals(
-            BuiltinWorkoutEnd(
-                epochSeconds = 1_000 + 90 * 60 + 1,
-                source = BuiltinWorkoutEndSource.FinalHeartRateSample,
-            ),
+    fun activeWorkoutStream_doesNotUseItsLatestSampleAsAnEndMarker() {
+        assertNull(
             resolveBuiltinWorkoutEnd(
                 workoutId = 1_000,
                 recordedEndEpochSeconds = 1_000 + 90 * 60,
