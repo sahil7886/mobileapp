@@ -43,4 +43,23 @@ class NativeHeartRateExporterTest {
             sample.syncIdentifier,
         )
     }
+
+    @Test
+    fun correctedWorkout_keepsIdentityAndRaisesVersion() {
+        val original = workout(endEpochSeconds = 1_725_003_600, syncVersion = 1)
+        val correction = workout(endEpochSeconds = 1_725_002_400, syncVersion = 2)
+
+        assertEquals(original.syncIdentifier, correction.syncIdentifier)
+        assertEquals(1, original.syncVersion)
+        assertEquals(2, correction.syncVersion)
+    }
+
+    private fun workout(endEpochSeconds: Long, syncVersion: Int) = WorkoutHeartRateExport(
+        sourceRecordId = "builtin-workout-v1:1725000000:6",
+        type = WorkoutHeartRateExportType.Running,
+        startEpochSeconds = 1_725_000_000,
+        endEpochSeconds = endEpochSeconds,
+        heartRateSamples = emptyList(),
+        syncVersion = syncVersion,
+    )
 }

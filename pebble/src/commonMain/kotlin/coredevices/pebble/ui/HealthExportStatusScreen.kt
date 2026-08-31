@@ -15,8 +15,9 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.TimeInput
 import androidx.compose.material3.AlertDialog
-import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.rememberTimePickerState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
@@ -31,9 +32,14 @@ import coredevices.pebble.health.HealthExportStatus
 import coredevices.pebble.health.HealthSyncTracker
 import coredevices.pebble.health.PlatformHealthSync
 import coredevices.pebble.health.BuiltinWorkoutCorrection
+import kotlinx.datetime.DatePeriod
 import kotlinx.coroutines.launch
 import kotlinx.datetime.Instant
+import kotlinx.datetime.LocalDateTime
+import kotlinx.datetime.LocalTime
 import kotlinx.datetime.TimeZone
+import kotlinx.datetime.plus
+import kotlinx.datetime.toInstant
 import kotlinx.datetime.toLocalDateTime
 import org.koin.compose.koinInject
 
@@ -109,7 +115,8 @@ fun HealthExportStatusScreen(topBarParams: TopBarParams) {
             }
             Text(
                 "Choose the actual end time if you stopped exercising before you stopped the watch. " +
-                    "The extra raw records stay on this phone but are left out of Apple Health.",
+                    "The extra raw records stay on this phone but are excluded from the corrected " +
+                    "workout in Apple Health.",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
@@ -185,30 +192,43 @@ private fun WorkoutEndCorrectionDialog(
     onDismiss: () -> Unit,
     onConfirm: (Long) -> Unit,
 ) {
-    var endMinutes by remember(workout) {
-        mutableStateOf(((workout.effectiveEndEpochSeconds - workout.workoutId) / 60).toString())
-    }
-    val requestedMinutes = endMinutes.toLongOrNull()
-    val maxMinutes = (workout.recordedEndEpochSeconds - workout.workoutId) / 60
-    val valid = requestedMinutes != null && requestedMinutes in 1..maxMinutes
+    val timeZone = TimeZone.currentSystemDefault()
+    val currentEnd = Instant.fromEpochSeconds(workout.effectiveEndEpochSeconds)
+        .toLocalDateTime(timeZone)
+    val endTime = rememberTimePickerState(
+        initialHour = currentEnd.hour,
+        initialMinute = currentEnd.minute,
+        is24Hour = false,
+    )
+    val requestedEnd = resolveCorrectedWorkoutEnd(
+        workoutStartEpochSeconds = workout.workoutId,
+        recordedEndEpochSeconds = workout.recordedEndEpochSeconds,
+        hour = endTime.hour,
+        minute = endTime.minute,
+        timeZone = timeZone,
+    )
     AlertDialog(
         onDismissRequest = onDismiss,
         title = { Text("Correct workout end") },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text("Started ${workout.workoutId.toDisplayTime()}")
-                Text("Watch stopped ${workout.recordedEndEpochSeconds.toDisplayTime()}")
-                OutlinedTextField(
-                    value = endMinutes,
-                    onValueChange = { endMinutes = it.filter(Char::isDigit) },
-                    label = { Text("Actual duration (minutes)") },
-                    isError = endMinutes.isNotEmpty() && !valid,
-                    singleLine = true,
-                )
-                Text(
-                    "Enter 1–$maxMinutes minutes. Apple Health will be updated to this duration.",
-                    style = MaterialTheme.typography.bodySmall,
-                )
+                Text("Recorded end ${workout.recordedEndEpochSeconds.toDisplayTime()}")
+                Text("Actual end time", style = MaterialTheme.typography.labelLarge)
+                TimeInput(state = endTime)
+                if (requestedEnd != null) {
+                    Text(
+                        "New end ${requestedEnd.toDisplayTime()} · " +
+                            "${(requestedEnd - workout.workoutId) / 60} min",
+                        style = MaterialTheme.typography.bodySmall,
+                    )
+                } else {
+                    Text(
+                        "Choose a time after the start and no later than the recorded end.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.error,
+                    )
+                }
                 errorMessage?.let { error ->
                     Text(error, color = MaterialTheme.colorScheme.error)
                 }
@@ -216,14 +236,41 @@ private fun WorkoutEndCorrectionDialog(
         },
         confirmButton = {
             TextButton(
-                enabled = valid && !isSubmitting,
-                onClick = { onConfirm(workout.workoutId + requireNotNull(requestedMinutes) * 60) },
+                enabled = requestedEnd != null && !isSubmitting,
+                onClick = { onConfirm(requireNotNull(requestedEnd)) },
             ) { Text(if (isSubmitting) "Updating…" else "Update Apple Health") }
         },
         dismissButton = {
             TextButton(enabled = !isSubmitting, onClick = onDismiss) { Text("Cancel") }
         },
     )
+}
+
+/**
+ * Resolves a picked wall-clock time to this workout's date. A clock time at or before the start
+ * rolls into the next day, which keeps overnight workouts editable without asking for a date.
+ */
+internal fun resolveCorrectedWorkoutEnd(
+    workoutStartEpochSeconds: Long,
+    recordedEndEpochSeconds: Long,
+    hour: Int,
+    minute: Int,
+    timeZone: TimeZone,
+): Long? {
+    if (hour !in 0..23 || minute !in 0..59) return null
+    if (recordedEndEpochSeconds <= workoutStartEpochSeconds) return null
+
+    val startDate = Instant.fromEpochSeconds(workoutStartEpochSeconds)
+        .toLocalDateTime(timeZone)
+        .date
+    val time = LocalTime(hour, minute)
+    var candidate = LocalDateTime(startDate, time).toInstant(timeZone).epochSeconds
+    if (candidate <= workoutStartEpochSeconds) {
+        candidate = LocalDateTime(startDate.plus(DatePeriod(days = 1)), time)
+            .toInstant(timeZone)
+            .epochSeconds
+    }
+    return candidate.takeIf { it <= recordedEndEpochSeconds }
 }
 
 @Composable

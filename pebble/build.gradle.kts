@@ -8,6 +8,11 @@ plugins {
     alias(libs.plugins.kotlinx.atomicfu)
 }
 
+val xcodeDeveloperDir = providers.exec {
+    isIgnoreExitValue = true
+    commandLine("xcode-select", "-p")
+}.standardOutput.asText.map(String::trim)
+
 
 kotlin {
 // Target declarations - add or remove as needed below. These define
@@ -24,14 +29,18 @@ kotlin {
 // https://developer.android.com/kotlin/multiplatform/migrate
     val xcfName = "pebbleKit"
 
-    iosArm64 {
-        binaries.framework {
-            baseName = xcfName
+    listOf(iosArm64(), iosSimulatorArm64()).forEach { target ->
+        target.binaries.all {
+            val swiftPlatform = if (target.konanTarget.name.contains("simulator")) {
+                "iphonesimulator"
+            } else {
+                "iphoneos"
+            }
+            linkerOpts(
+                "-L${xcodeDeveloperDir.get()}/Toolchains/XcodeDefault.xctoolchain/usr/lib/swift/$swiftPlatform",
+            )
         }
-    }
-
-    iosSimulatorArm64 {
-        binaries.framework {
+        target.binaries.framework {
             baseName = xcfName
         }
     }
