@@ -7,6 +7,9 @@ class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCenterDele
         let res = IOSDelegate.shared.didFinishLaunching(application: application)
         SpeechAnalyzerBridge.register()
         UNUserNotificationCenter.current().delegate = self
+        if let url = launchOptions?[.url] as? URL {
+            _ = IOSDelegate.shared.handleOpenUrl(url: url)
+        }
         return res
     }
     
