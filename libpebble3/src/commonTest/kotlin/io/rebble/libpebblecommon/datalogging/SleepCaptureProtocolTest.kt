@@ -27,6 +27,27 @@ class SleepCaptureProtocolTest {
     }
 
     @Test
+    fun `decodes version 2 records with a full-width sequence`() {
+        val decoded = requireNotNull(
+            SleepCaptureProtocol.decode(
+                recordV2(
+                    sessionId = 1_700_000_000L,
+                    sequence = 70_000L,
+                    timestamp = 1_700_000_030L,
+                    value = 812,
+                    quality = 5,
+                    type = SleepCaptureProtocol.TYPE_PPI,
+                ),
+                1_700_000_100L,
+            ),
+        )
+
+        assertEquals(70_000L, decoded.sequence)
+        assertTrue(decoded.recordId.startsWith("sleep-capture-v2:"))
+        assertTrue(decoded.recordId.endsWith(":1700000000:70000"))
+    }
+
+    @Test
     fun `accepts terminal drop diagnostic but rejects malformed records`() {
         val complete = record(
             sessionId = 1_700_000_000L,
@@ -71,6 +92,24 @@ class SleepCaptureProtocolTest {
         bytes[11] = (value ushr 8).toByte()
         bytes[12] = quality.toByte()
         bytes[13] = ((1 shl 6) or flags or type).toByte()
+    }
+
+    private fun recordV2(
+        sessionId: Long,
+        sequence: Long,
+        timestamp: Long,
+        value: Int,
+        quality: Int,
+        type: Int,
+        flags: Int = 0,
+    ): ByteArray = ByteArray(SleepCaptureProtocol.RECORD_SIZE_BYTES_V2).also { bytes ->
+        putUInt32(bytes, 0, sessionId)
+        putUInt32(bytes, 4, sequence)
+        putUInt32(bytes, 8, timestamp)
+        bytes[12] = value.toByte()
+        bytes[13] = (value ushr 8).toByte()
+        bytes[14] = quality.toByte()
+        bytes[15] = ((2 shl 6) or flags or type).toByte()
     }
 
     private fun putUInt32(bytes: ByteArray, offset: Int, value: Long) {

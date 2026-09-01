@@ -12,15 +12,18 @@ class SleepCaptureDataProcessor(
     private val logger = Logger.withTag("SleepCapture")
 
     suspend fun process(payload: ByteArray, itemSize: UShort): Boolean {
-        val expectedSize = SleepCaptureProtocol.RECORD_SIZE_BYTES
-        if (itemSize.toInt() != expectedSize || payload.size % expectedSize != 0) {
+        val recordSize = itemSize.toInt()
+        val unsupportedRecordSize =
+            recordSize != SleepCaptureProtocol.RECORD_SIZE_BYTES &&
+                recordSize != SleepCaptureProtocol.RECORD_SIZE_BYTES_V2
+        if (unsupportedRecordSize || payload.size % recordSize != 0) {
             logger.e {
                 "SLEEP_CAPTURE incompatible packet itemSize=$itemSize payload=${payload.size}; retaining"
             }
             return false
         }
         val receivedAt = Clock.System.now().epochSeconds
-        val records = payload.asList().chunked(expectedSize).map {
+        val records = payload.asList().chunked(recordSize).map {
             SleepCaptureProtocol.decode(it.toByteArray(), receivedAt)
         }
         if (records.any { it == null }) {

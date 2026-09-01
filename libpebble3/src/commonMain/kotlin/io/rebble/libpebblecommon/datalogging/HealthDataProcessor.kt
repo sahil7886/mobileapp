@@ -6,14 +6,12 @@ import io.rebble.libpebblecommon.database.dao.HealthDao
 import io.rebble.libpebblecommon.database.dao.insertHealthDataWithPriority
 import io.rebble.libpebblecommon.database.dao.insertOverlayDataWithDeduplication
 import io.rebble.libpebblecommon.database.entity.HealthStatDao
-import io.rebble.libpebblecommon.di.LibPebbleCoroutineScope
 import io.rebble.libpebblecommon.health.parsers.parseOverlayData
 import io.rebble.libpebblecommon.health.parsers.parseStepsData
 import io.rebble.libpebblecommon.services.updateHealthStatsInDatabase
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
-import kotlinx.coroutines.launch
 import kotlinx.datetime.DatePeriod
 import kotlinx.datetime.LocalDate
 import kotlinx.datetime.TimeZone
@@ -32,14 +30,12 @@ import kotlin.uuid.Uuid
  * Battery optimization is handled by throttling sync REQUESTS, not data reception.
  */
 class HealthDataProcessor(
-    private val scope: LibPebbleCoroutineScope,
     private val healthDao: HealthDao,
     private val healthStatDao: HealthStatDao,
 ) {
     private val logger = Logger.withTag("HealthDataProcessor")
 
     private val healthSessions = mutableMapOf<UByte, HealthSession>()
-    private val pendingData = mutableMapOf<UByte, MutableList<PendingDataItem>>()
     private val lastTodayUpdateDate = MutableStateFlow<LocalDate?>(null)
     private val lastTodayUpdateTime = MutableStateFlow(0L)
     private val _healthDataUpdated = MutableSharedFlow<Unit>(replay = 0)
@@ -67,73 +63,78 @@ class HealthDataProcessor(
         logger.d {
             "HEALTH_SESSION: Opened session $sessionId for ${tagName(tag)} (tag=$tag, itemSize=$itemSize bytes)"
         }
-
-        // Process any data that arrived before the session was opened
-        pendingData.remove(sessionId)?.let { pending ->
-            logger.d { "HEALTH_SESSION: Processing ${pending.size} pending data items for session $sessionId" }
-            pending.forEach { item ->
-                processDataItem(session, sessionId, item.payload, item.itemsLeft)
-            }
-        }
     }
 
-    fun handleSendDataItems(sessionId: UByte, payload: ByteArray, itemsLeft: UInt) {
+    /**
+     * Persist a health payload before allowing DataLogging to ACK it. Returning false retains the
+     * payload in the watch buffer so a reconnect or process death cannot silently lose sleep data.
+     */
+    suspend fun handleSendDataItems(
+        sessionId: UByte,
+        payload: ByteArray,
+        itemsLeft: UInt,
+    ): Boolean {
         val session = healthSessions[sessionId]
         if (session == null) {
-            // Queue data for processing when session opens (handles race condition)
-            logger.w { "HEALTH_DATA: Session $sessionId not found, queuing ${payload.size} bytes for later processing" }
-            pendingData.getOrPut(sessionId) { mutableListOf() }
-                .add(PendingDataItem(payload, itemsLeft))
-            return
+            logger.w {
+                "HEALTH_DATA: Session $sessionId not found; retaining ${payload.size} bytes on watch"
+            }
+            return false
         }
 
         processDataItem(session, sessionId, payload, itemsLeft)
+        return true
     }
 
-    private fun processDataItem(session: HealthSession, sessionId: UByte, payload: ByteArray, itemsLeft: UInt) {
+    private suspend fun processDataItem(
+        session: HealthSession,
+        sessionId: UByte,
+        payload: ByteArray,
+        itemsLeft: UInt,
+    ) {
         val payloadSize = payload.size
         logger.d { "HEALTH_DATA: handleSendDataItems called (session=$sessionId, ${payloadSize} bytes, $itemsLeft items remaining)" }
 
-        // Process and store the health data in the database
-        scope.launch {
-            try {
-                val summary = processHealthData(session, payload)
+        // The caller sends ACK only after these database writes complete.
+        val summary = processHealthData(session, payload)
 
+        logger.d {
+            buildString {
+                append("HEALTH_SESSION: Received data for ${tagName(session.tag)} (session=$sessionId, ")
+                append("$payloadSize bytes, $itemsLeft items remaining")
+                if (summary != null) {
+                    append(") - $summary")
+                } else {
+                    append(")")
+                }
+            }
+        }
+
+        // Update today's movement and recent sleep data when we finish receiving a batch
+        if (itemsLeft.toInt() == 0) {
+            val timeZone = TimeZone.currentSystemDefault()
+            val today = System.now().toLocalDateTime(timeZone).date
+            val now = System.now().toEpochMilliseconds()
+            val timeSinceLastUpdate = now - lastTodayUpdateTime.value
+
+            val shouldUpdate = lastTodayUpdateDate.value != today
+
+            if (shouldUpdate) {
                 logger.d {
-                    buildString {
-                        append("HEALTH_SESSION: Received data for ${tagName(session.tag)} (session=$sessionId, ")
-                        append("$payloadSize bytes, $itemsLeft items remaining")
-                        if (summary != null) {
-                            append(") - $summary")
-                        } else {
-                            append(")")
-                        }
-                    }
+                    "HEALTH_DATA: Received new data, updating today's movement and recent sleep data (last update ${timeSinceLastUpdate / 60_000}min ago)"
                 }
-
-                // Update today's movement and recent sleep data when we finish receiving a batch
-                if (itemsLeft.toInt() == 0) {
-                    val timeZone = TimeZone.currentSystemDefault()
-                    val today = System.now().toLocalDateTime(timeZone).date
-                    val now = System.now().toEpochMilliseconds()
-                    val timeSinceLastUpdate = now - lastTodayUpdateTime.value
-
-                    val shouldUpdate = lastTodayUpdateDate.value != today
-
-                    if (shouldUpdate) {
-                        logger.d {
-                            "HEALTH_DATA: Received new data, updating today's movement and recent sleep data (last update ${timeSinceLastUpdate / 60_000}min ago)"
-                        }
-                        // Today's data is included in the weekly update, no separate call needed
-                        updateHealthStatsInDatabase(healthDao, healthStatDao, today, today.minus(DatePeriod(days = 29)), timeZone)
-                        lastTodayUpdateDate.value = today
-                        lastTodayUpdateTime.value = now
-                    } else {
-                        logger.d { "HEALTH_DATA: Skipping today update - already updated today" }
-                    }
-                }
-            } catch (e: Exception) {
-                logger.e(e) { "HEALTH_DATA: Failed to process health data for session $sessionId (${payload.size} bytes)" }
+                // Today's data is included in the weekly update, no separate call needed
+                updateHealthStatsInDatabase(
+                    healthDao,
+                    healthStatDao,
+                    today,
+                    today.minus(DatePeriod(days = 29)),
+                    timeZone,
+                )
+                lastTodayUpdateDate.value = today
+                lastTodayUpdateTime.value = now
+            } else {
+                logger.d { "HEALTH_DATA: Skipping today update - already updated today" }
             }
         }
     }
@@ -141,12 +142,6 @@ class HealthDataProcessor(
     fun handleSessionClose(sessionId: UByte) {
         healthSessions.remove(sessionId)?.let { session ->
             logger.d { "HEALTH_SESSION: Closed session $sessionId for ${tagName(session.tag)}" }
-        }
-        // Clean up any pending data that was never processed
-        pendingData.remove(sessionId)?.let { pending ->
-            if (pending.isNotEmpty()) {
-                logger.w { "HEALTH_SESSION: Discarding ${pending.size} pending data items for closed session $sessionId (session opened too late or never)" }
-            }
         }
     }
 
@@ -237,9 +232,4 @@ data class HealthSession(
     val tag: UInt,
     val appUuid: Uuid,
     val itemSize: UShort,
-)
-
-data class PendingDataItem(
-    val payload: ByteArray,
-    val itemsLeft: UInt,
 )

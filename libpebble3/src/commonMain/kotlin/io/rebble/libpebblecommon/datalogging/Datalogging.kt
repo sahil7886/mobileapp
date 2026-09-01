@@ -37,8 +37,7 @@ class Datalogging(
     ): Boolean {
         // Handle health tags
         if (tag in HealthDataProcessor.HEALTH_TAGS) {
-            healthDataProcessor.handleSendDataItems(sessionId, data, itemsLeft)
-            return true
+            return healthDataProcessor.handleSendDataItems(sessionId, data, itemsLeft)
         }
 
         if (uuid == HealthCaptureProtocol.APPLICATION_UUID &&
@@ -55,7 +54,7 @@ class Datalogging(
             return builtinWorkoutPpiDataProcessor.process(data, itemSize)
         }
 
-        if (uuid == SYSTEM_APP_UUID && tag == SleepCaptureProtocol.DATA_LOGGING_TAG) {
+        if (uuid == SYSTEM_APP_UUID && isSleepCaptureTag(tag)) {
             return sleepCaptureDataProcessor.process(data, itemSize)
         }
 
@@ -109,7 +108,7 @@ class Datalogging(
         if (applicationUuid == SYSTEM_APP_UUID && tag == BuiltinWorkoutPpiProtocol.DATA_LOGGING_TAG) {
             logger.d { "BUILTIN_WORKOUT_PPI session=$sessionId itemSize=$itemSize opened" }
         }
-        if (applicationUuid == SYSTEM_APP_UUID && tag == SleepCaptureProtocol.DATA_LOGGING_TAG) {
+        if (applicationUuid == SYSTEM_APP_UUID && isSleepCaptureTag(tag)) {
             logger.d { "SLEEP_CAPTURE session=$sessionId itemSize=$itemSize opened" }
         }
     }
@@ -127,7 +126,7 @@ class Datalogging(
         if (tag == BuiltinWorkoutPpiProtocol.DATA_LOGGING_TAG) {
             logger.d { "BUILTIN_WORKOUT_PPI session=$sessionId closed" }
         }
-        if (tag == SleepCaptureProtocol.DATA_LOGGING_TAG) {
+        if (isSleepCaptureTag(tag)) {
             logger.d { "SLEEP_CAPTURE session=$sessionId closed" }
         }
     }
@@ -136,6 +135,9 @@ class Datalogging(
         private val MEMFAULT_CHUNKS_TAG: UInt = 86u
         private val ANALYTICS_HEARTBEAT_TAG: UInt = 87u
     }
+
+    private fun isSleepCaptureTag(tag: UInt): Boolean =
+        tag == SleepCaptureProtocol.DATA_LOGGING_TAG || tag == SleepCaptureProtocol.DATA_LOGGING_TAG_V2
 }
 
 class MemfaultChunk : StructMappable() {
