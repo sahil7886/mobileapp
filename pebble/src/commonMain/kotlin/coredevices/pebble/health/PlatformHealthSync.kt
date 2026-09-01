@@ -711,6 +711,7 @@ class PlatformHealthSync(
         val genericExerciseOverlays = exerciseOverlays - nativeManagedExerciseOverlays
 
         var maxSyncedTimestamp = lastTimestamp
+        var firstFailedOverlayStart: Long? = null
 
         // Write sleep sessions separately so exercise failures don't block sleep
         val sleepRecords = if (supportsSleepWriting()) buildSleepSessions(sleepOverlays) else emptyList()
@@ -722,6 +723,10 @@ class PlatformHealthSync(
                 logger.d { "Synced ${sleepRecords.size} sleep records" }
             } else {
                 logger.e { "Failed to write sleep records: ${result.exceptionOrNull()}" }
+                firstFailedOverlayStart = minOf(
+                    firstFailedOverlayStart ?: Long.MAX_VALUE,
+                    sleepOverlays.minOf { it.startTime },
+                )
             }
         } else if (sleepOverlays.isNotEmpty()) {
             maxSyncedTimestamp = maxOf(maxSyncedTimestamp, sleepOverlays.maxOf { it.startTime })
@@ -763,6 +768,10 @@ class PlatformHealthSync(
                 logger.d { "Synced ${exerciseRecords.size} exercise records" }
             } else {
                 logger.e { "Failed to write exercise records: ${result.exceptionOrNull()}" }
+                firstFailedOverlayStart = minOf(
+                    firstFailedOverlayStart ?: Long.MAX_VALUE,
+                    genericExerciseOverlays.minOf { it.startTime },
+                )
             }
         } else if (genericExerciseOverlays.isNotEmpty()) {
             maxSyncedTimestamp = maxOf(maxSyncedTimestamp, genericExerciseOverlays.maxOf { it.startTime })
@@ -774,8 +783,13 @@ class PlatformHealthSync(
             )
         }
 
-        if (maxSyncedTimestamp > lastTimestamp) {
-            tracker.lastSyncedOverlayTimestamp = maxSyncedTimestamp
+        val checkpoint = overlayCheckpointAfterBatches(
+            previousCheckpoint = lastTimestamp,
+            highestSuccessfulStart = maxSyncedTimestamp,
+            firstFailedStart = firstFailedOverlayStart,
+        )
+        if (checkpoint > lastTimestamp) {
+            tracker.lastSyncedOverlayTimestamp = checkpoint
         }
     }
 
@@ -786,25 +800,7 @@ class PlatformHealthSync(
         val valid = overlays.filter { it.duration > 0 }.sortedBy { it.startTime }
         if (valid.isEmpty()) return emptyList()
 
-        val groups = mutableListOf<MutableList<OverlayDataEntity>>()
-        var currentGroup = mutableListOf(valid.first())
-
-        for (i in 1 until valid.size) {
-            val prev = currentGroup.last()
-            val prevEnd = prev.startTime + prev.duration
-            val curr = valid[i]
-
-            // Group overlays within 2 hours of each other into one session
-            if (curr.startTime - prevEnd <= 2 * 3600) {
-                currentGroup.add(curr)
-            } else {
-                groups += currentGroup
-                currentGroup = mutableListOf(curr)
-            }
-        }
-        groups += currentGroup
-
-        return groups.mapNotNull { group ->
+        return groupSleepOverlays(valid).mapNotNull { group ->
             try {
                 createSleepSession(group)
             } catch (e: Exception) {
@@ -983,24 +979,35 @@ internal fun computeSleepStageIntervals(overlays: List<OverlayDataEntity>): List
             else -> false
         }
     }
-    val deepRanges = deepOverlays
-        .map { it.startTime to it.startTime + it.duration }
-        .sortedBy { it.first }
 
     val intervals = mutableListOf<SleepStageInterval>()
-    deepRanges.forEach { (s, e) ->
-        intervals += SleepStageInterval(s, e, isDeep = true)
-    }
     lightOverlays.forEach { container ->
+        val containerStart = container.startTime
         val containerEnd = container.startTime + container.duration
-        var cursor = container.startTime
+        val deepRanges = deepOverlays
+            .mapNotNull { deep ->
+                val deepStart = maxOf(containerStart, deep.startTime)
+                val deepEnd = minOf(containerEnd, deep.startTime + deep.duration)
+                (deepStart to deepEnd).takeIf { it.first < it.second }
+            }
+            .sortedBy { it.first }
+            .fold(mutableListOf<Pair<Long, Long>>()) { merged, range ->
+                val previous = merged.lastOrNull()
+                if (previous != null && range.first <= previous.second) {
+                    merged[merged.lastIndex] = previous.first to maxOf(previous.second, range.second)
+                } else {
+                    merged += range
+                }
+                merged
+            }
+
+        var cursor = containerStart
         for ((deepStart, deepEnd) in deepRanges) {
-            if (deepEnd <= cursor) continue
-            if (deepStart >= containerEnd) break
             if (cursor < deepStart) {
                 intervals += SleepStageInterval(cursor, deepStart, isDeep = false)
             }
-            cursor = maxOf(cursor, deepEnd)
+            intervals += SleepStageInterval(deepStart, deepEnd, isDeep = true)
+            cursor = deepEnd
         }
         if (cursor < containerEnd) {
             intervals += SleepStageInterval(cursor, containerEnd, isDeep = false)
@@ -1008,4 +1015,46 @@ internal fun computeSleepStageIntervals(overlays: List<OverlayDataEntity>): List
     }
     intervals.sortBy { it.startSec }
     return intervals
+}
+
+/**
+ * Keeps deeply nested stages with their enclosing sleep container.  Comparing only against the
+ * immediately preceding overlay splits a long sleep when its first DeepSleep stage ends more than
+ * two hours before the next stage.
+ */
+internal fun groupSleepOverlays(overlays: List<OverlayDataEntity>): List<List<OverlayDataEntity>> {
+    if (overlays.isEmpty()) return emptyList()
+
+    val sorted = overlays.sortedBy { it.startTime }
+    val groups = mutableListOf<MutableList<OverlayDataEntity>>()
+    var currentGroup = mutableListOf(sorted.first())
+    var currentEnd = sorted.first().startTime + sorted.first().duration
+
+    for (overlay in sorted.drop(1)) {
+        // Group overlays within two hours of any interval already in the group, not merely the
+        // most recently started interval. This preserves a container with multiple deep stages.
+        if (overlay.startTime - currentEnd <= 2 * 3600) {
+            currentGroup += overlay
+            currentEnd = maxOf(currentEnd, overlay.startTime + overlay.duration)
+        } else {
+            groups += currentGroup
+            currentGroup = mutableListOf(overlay)
+            currentEnd = overlay.startTime + overlay.duration
+        }
+    }
+    groups += currentGroup
+    return groups
+}
+
+/**
+ * A timestamp checkpoint must never cross a batch that failed to reach the health platform.
+ * The DAO query is strict (`startTime > checkpoint`), so retain the failed timestamp itself.
+ */
+internal fun overlayCheckpointAfterBatches(
+    previousCheckpoint: Long,
+    highestSuccessfulStart: Long,
+    firstFailedStart: Long?,
+): Long {
+    val beforeFirstFailure = firstFailedStart?.minus(1) ?: highestSuccessfulStart
+    return maxOf(previousCheckpoint, minOf(highestSuccessfulStart, beforeFirstFailure))
 }

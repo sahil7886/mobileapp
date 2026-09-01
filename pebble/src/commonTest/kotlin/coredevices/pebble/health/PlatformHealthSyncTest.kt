@@ -166,6 +166,19 @@ class PlatformHealthSyncTest {
     }
 
     @Test
+    fun deepPeriodOutsideAContainerIsNotExportedAsSleep() {
+        assertEquals(
+            listOf(light(0, 3600)),
+            computeSleepStageIntervals(
+                listOf(
+                    overlay(start = 0, duration = 3600, type = OverlayType.Sleep),
+                    overlay(start = 7200, duration = 600, type = OverlayType.DeepSleep),
+                ),
+            ),
+        )
+    }
+
+    @Test
     fun splitSleep_twoContainers_eachCarvesItsOwnDeep() {
         val intervals = computeSleepStageIntervals(
             listOf(
@@ -185,6 +198,32 @@ class PlatformHealthSyncTest {
                 light(8600, 10800),
             ),
             intervals,
+        )
+    }
+
+    @Test
+    fun nestedDeepStagesStayWithTheirLongSleepContainer() {
+        val groups = groupSleepOverlays(
+            listOf(
+                overlay(start = 0, duration = 8 * 3600, type = OverlayType.Sleep),
+                overlay(start = 3600, duration = 1800, type = OverlayType.DeepSleep),
+                overlay(start = 4 * 3600, duration = 1800, type = OverlayType.DeepSleep),
+            ),
+        )
+
+        assertEquals(1, groups.size)
+        assertEquals(3, groups.single().size)
+    }
+
+    @Test
+    fun failedOverlayBatchDoesNotAdvancePastItsFirstRecord() {
+        assertEquals(
+            199,
+            overlayCheckpointAfterBatches(
+                previousCheckpoint = 100,
+                highestSuccessfulStart = 400,
+                firstFailedStart = 200,
+            ),
         )
     }
 
