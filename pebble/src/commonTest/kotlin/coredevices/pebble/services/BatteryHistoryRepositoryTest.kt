@@ -37,6 +37,22 @@ class BatteryHistoryRepositoryTest {
     }
 
     @Test
+    fun includesFlatIntervalsInTheDrainRate() {
+        val summary = calculateBatteryUsageSummary(
+            samples = listOf(
+                sample(level = 90, hour = 0),
+                sample(level = 90, hour = 12),
+                sample(level = 80, hour = 24),
+            ),
+            currentBatteryLevel = 80,
+        )
+
+        requireNotNull(summary)
+        assertEquals(10.0, summary.drainPerDay)
+        assertEquals(192.0, summary.estimatedHoursRemaining)
+    }
+
+    @Test
     fun waitsForEnoughDischargeData() {
         val summary = calculateBatteryUsageSummary(
             samples = listOf(

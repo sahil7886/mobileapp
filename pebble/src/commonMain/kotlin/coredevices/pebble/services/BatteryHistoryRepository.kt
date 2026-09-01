@@ -2,6 +2,8 @@ package coredevices.pebble.services
 
 import coredevices.database.BatteryHistoryDao
 import coredevices.database.BatteryHistoryEntry
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.flow.Flow
 import kotlin.time.Clock
 
@@ -15,32 +17,35 @@ class BatteryHistoryRepository(
     private val dao: BatteryHistoryDao,
     private val clock: Clock,
 ) {
+    private val recordMutex = Mutex()
     private val latestSamples = mutableMapOf<String, BatteryHistoryEntry>()
     private var lastCleanupAt: Long? = null
 
     fun observe(serial: String): Flow<List<BatteryHistoryEntry>> = dao.observeForSerial(serial)
 
     suspend fun record(serial: String, batteryLevel: Int) {
-        if (batteryLevel !in 0..100) return
+        recordMutex.withLock {
+            if (batteryLevel !in 0..100) return@withLock
 
-        val now = clock.now().toEpochMilliseconds()
-        val previous = latestSamples[serial] ?: dao.getLatestForSerial(serial)
-        if (previous != null && previous.batteryLevel == batteryLevel && now - previous.recordedAt < SAMPLE_INTERVAL_MS) {
-            return
-        }
+            val now = clock.now().toEpochMilliseconds()
+            val previous = latestSamples[serial] ?: dao.getLatestForSerial(serial)
+            if (previous != null && previous.batteryLevel == batteryLevel && now - previous.recordedAt < SAMPLE_INTERVAL_MS) {
+                return@withLock
+            }
 
-        val sample = BatteryHistoryEntry(
-            serial = serial,
-            batteryLevel = batteryLevel,
-            recordedAt = now,
-        )
-        dao.insert(sample)
-        latestSamples[serial] = sample
+            val sample = BatteryHistoryEntry(
+                serial = serial,
+                batteryLevel = batteryLevel,
+                recordedAt = now,
+            )
+            dao.insert(sample)
+            latestSamples[serial] = sample
 
-        val lastCleanup = lastCleanupAt
-        if (lastCleanup == null || now - lastCleanup >= CLEANUP_INTERVAL_MS) {
-            dao.deleteBefore(now - RETENTION_MS)
-            lastCleanupAt = now
+            val lastCleanup = lastCleanupAt
+            if (lastCleanup == null || now - lastCleanup >= CLEANUP_INTERVAL_MS) {
+                dao.deleteBefore(now - RETENTION_MS)
+                lastCleanupAt = now
+            }
         }
     }
 }
@@ -60,14 +65,14 @@ internal fun calculateBatteryUsageSummary(
     samples.zipWithNext().forEach { (start, end) ->
         val drop = start.batteryLevel - end.batteryLevel
         val elapsed = end.recordedAt - start.recordedAt
-        if (drop > 0 && elapsed > 0) {
+        if (drop >= 0 && elapsed > 0) {
             drainedPercent += drop
             drainingMillis += elapsed
         }
     }
 
     if (drainedPercent < 2 || drainingMillis <= 0) return null
-    val drainPerDay = drainedPercent.toDouble() / drainingMillis * 24 * 60 * 60 * 1000
+    val drainPerDay = drainedPercent.toDouble() * (24 * 60 * 60 * 1000) / drainingMillis
     if (drainPerDay <= 0.0) return null
 
     return BatteryUsageSummary(
